@@ -70,6 +70,32 @@
 
 ---
 
+### 2026-07-13 — Photometric loss (Eq. 7) and the per-property optimizer (Phase 4)
+**File(s):** `src/losses.py`, `src/train.py`
+**Reference:** Paper §5.1, Eq. 7 (loss); §5.1 hyperparameters (per-property Adam groups, position LR schedule)
+
+**What it does (plain language):** Loss is `(1−λ)·L1 + λ·(1−SSIM)`, λ=0.2 — L1 as the robust per-pixel workhorse, SSIM as a windowed structural term computed via a separable Gaussian blur reused three times (on the images, their squares, their product) plus the variance/covariance identities. The optimizer is six separate Adam parameter groups (one per Gaussian property), each with its own learning rate spanning three orders of magnitude; position is the only one scaled by scene extent and decayed exponentially over training, since it's the only property whose optimal step size is genuinely time-varying by design.
+
+**What confused me initially:**
+1. The C1/C2 stabilizing constants in SSIM — repeatedly reached for "prevents division by near-zero" as a general instinct, but got the concrete failure case wrong: guessed a solid-black-vs-solid-black comparison without C1/C2 would still evaluate to 1, when it's actually `0/0 = NaN`. Came up three separate times before it was pinned down precisely.
+2. Conflated two different indexing mechanisms: "lockstep" (the six per-Gaussian *tensors* resizing together during clone/split/prune, from Phase 2) versus what the optimizer param groups' `"name"` key is actually for (letting code find "the means group" among the six *property groups*, independent of list order). These are unrelated mechanisms operating at different levels — one is about individual Gaussians, the other about property-type groups — and got merged into one answer.
+3. Got the direction backwards on why position LR is scaled by scene extent: reasoned that an unscaled LR in a scene scaled 100× larger would cause Gaussians to "jump out of the scene" (overshoot). The actual failure in that direction is the opposite — an unscaled LR becomes proportionally too *small* for a larger scene, so positions move too little and geometry fails to converge in the fixed step budget. Overshoot is the failure mode for the *opposite* case (LR too large relative to a small scene).
+4. Didn't have the mechanism for why `eps=1e-15` (vs. the framework default `1e-8`) matters for rarely-touched Gaussians — correctly guessed "over-weighted" but couldn't derive why without it being spelled out.
+5. Didn't engage with the actual shape difference between exponential and linear LR decay at the schedule's midpoint — restated the general "settle over time" motivation instead of comparing the two curves concretely.
+
+**How I resolved it:**
+1. Without C1/C2: identical solid-black patches give μ=0, var=0, cov=0 on both images, so numerator `(0+0)(0+0)=0` and denominator `(0+0)(0+0)=0` — that's `0/0`, undefined, not 1. *With* C1/C2, the same computation gives `(0+C1)(0+C2) / (0+C1)(0+C2) = 1`, exactly the stable, correct answer. The constants don't just "help" — without them this specific case is a real NaN.
+2. Lockstep = per-Gaussian bookkeeping, lives in `densify.py`, concerns N (the population size) growing/shrinking across six tensors together. `"name"` = per-property-group bookkeeping, lives in `train.py`, concerns finding 1 of 6 fixed groups inside `optimizer.param_groups`. Splitting or pruning a Gaussian never touches or needs the `"name"` mechanism at all.
+3. Scene-extent scaling exists to keep the *effective, relative* step size constant regardless of the arbitrary units a point cloud happens to be captured in. Too-small relative LR (unscaled LR, large scene) → positions barely move, training doesn't converge in budget. Too-large relative LR (unscaled LR, tiny scene) → overshoot/instability. The two failure modes are opposite ends of the same axis, not interchangeable.
+4. Adam's update is roughly `lr · m̂ / (√v̂ + eps)`. A rarely-visible Gaussian has mostly-zero gradients, so its running squared-gradient average (v̂) stays tiny. When `√v̂` is smaller than eps, eps dominates the denominator, capping the update at roughly `m̂ / eps` — a "large" eps (1e-8) artificially damps exactly the rare, real gradient signal these Gaussians depend on. Shrinking eps removes that artificial floor.
+5. At the schedule's midpoint (t=0.5): exponential decay (`0.01^0.5`) has already dropped to 10% of its initial value; linear decay at the same point is still at ~50%. Exponential front-loads the settling so position is mostly stabilized well before training ends, letting color/opacity/density-control operate against a largely-fixed position field for most of the run — linear would still be swinging by half its original step size deep into training.
+
+**Also worth logging: my own error, not the user's.** I told the user the hand-rolled-vs-torchmetrics SSIM discrepancy *grows* with image size; the actual numbers in the transcript *shrink* (3.6% → 0.77% → 0.28% as images get larger) — consistent with a border/padding-handling difference between implementations, since edge pixels are a shrinking fraction of the total as images grow. Worth remembering to verify a specific numeric trend before reasoning from it, even when narrating something that sounds obviously right.
+
+**One-liner for a slide:** "Eq. 7 is 80% robust pixel loss, 20% structural loss — and every numerical safety constant in this file (C1/C2, eps) exists to stop a ratio from dividing by something that's legitimately zero in some region of the data, not to fix a bug."
+
+---
+
 ## Presentation outline
 
 *Fill in as entries accumulate — don't plan this up front.*

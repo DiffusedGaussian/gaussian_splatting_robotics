@@ -28,14 +28,24 @@ LR_QUATS = 1e-3
 POSITION_LR_DECAY = 0.01  # final/initial ratio
 MAX_STEPS = 30_000
 
+SH_UPGRADE_EVERY = 1_000  # unlock one SH band per 1000 iters: 0 -> 1 -> 2 -> 3
+
+
+def sh_degree_at(step: int, max_degree: int = 3) -> int:
+    """§5.1: view-dependence is granted gradually, so geometry must settle
+    before higher SH bands have the capacity to explain errors away."""
+    return min(step // SH_UPGRADE_EVERY, max_degree)
+
 
 def build_optimizer(g: GaussianModel, scene_extent: float) -> torch.optim.Adam:
     groups = [
         {"params": [g.means], "lr": LR_MEANS * scene_extent, "name": "means"},
         {"params": [g.sh_dc], "lr": LR_SH_DC, "name": "sh_dc"},
         {"params": [g.sh_rest], "lr": LR_SH_REST, "name": "sh_rest"},
-        {"params": [g.opacity_logits], "lr": LR_OPACITY, "name": "opacity"},
-        {"params": [g.log_scales], "lr": LR_SCALES, "name": "scales"},
+        # Group names must equal model attribute names: densification surgery
+        # (densify.py) uses them to write resized tensors back via setattr.
+        {"params": [g.opacity_logits], "lr": LR_OPACITY, "name": "opacity_logits"},
+        {"params": [g.log_scales], "lr": LR_SCALES, "name": "log_scales"},
         {"params": [g.quats], "lr": LR_QUATS, "name": "quats"},
     ]
     return torch.optim.Adam(groups, eps=1e-15)
