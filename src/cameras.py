@@ -72,6 +72,17 @@ class Scene:
     points_xyz: np.ndarray  # (N,3) sparse SfM points
     points_rgb: np.ndarray  # (N,3) uint8
 
+    @property
+    def extent(self) -> float:
+        """Scene scale = 1.1 x the radius of the camera rig (max distance of
+        any camera center from their centroid). Position learning rates are
+        expressed in world units, so they are multiplied by this — the same
+        config then works for a 2-unit tabletop and a 200-unit street.
+        """
+        centers = np.stack([c.cam_center for c in self.train_cameras])
+        centroid = centers.mean(axis=0)
+        return 1.1 * float(np.linalg.norm(centers - centroid, axis=1).max())
+
 
 def load_scene(scene_dir: str | Path, test_every: int = 8) -> Scene:
     scene_dir = Path(scene_dir)
