@@ -45,7 +45,7 @@ Rasterizer: gsplat (we do NOT reimplement Section 6 / the CUDA rasterizer).
 - [x] Phase 3
 - [x] Phase 4
 - [x] Phase 5
-- [ ] Phase 6
+- [x] Phase 6 — 4k iters @ /4 res on L4: loss 0.149→0.052, PSNR 23.19 (paper full-run: 25.19), census 136k→588k, opacity-reset dynamics visible at step 3000
 - [ ] Phase 7
 - [ ] Phase 8
 - [ ] Phase 9

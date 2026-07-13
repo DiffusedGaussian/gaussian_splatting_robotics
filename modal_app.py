@@ -121,9 +121,68 @@ def render_untrained(camera_index: int = 0) -> bytes:
     return png.tobytes()
 
 
+@app.function(
+    image=image, gpu="L4", timeout=3600, volumes={VOLUME_PATH: volume}
+)
+def debug_train(iterations: int = 4000, downscale: int = 4) -> dict:
+    """Phase 6: cheap correctness run at reduced resolution. Health checks:
+    loss falls, PSNR climbs, Gaussian count grows then stabilizes."""
+    import io
+    import json
+
+    import cv2
+    import torch
+
+    from src.cameras import load_scene
+    from src.data import prepare_views
+    from src.gaussians import GaussianModel
+    from src.train import build_optimizer, render_view, sh_degree_at, train
+
+    device = torch.device("cuda")
+    scene = load_scene(f"{VOLUME_PATH}/truck")
+    train_views = prepare_views(scene.train_cameras, device, downscale)
+    test_views = prepare_views(scene.test_cameras, device, downscale)
+
+    g = GaussianModel.from_sfm_points(scene.points_xyz, scene.points_rgb).to(device)
+    optimizer = build_optimizer(g, scene.extent)
+    history = train(
+        g, optimizer, train_views, scene.extent, iterations, test_views=test_views
+    )
+
+    # Big + durable -> Volume (committed); small + wanted-now -> return value.
+    torch.save(
+        {"model": g.state_dict(), "iterations": iterations, "downscale": downscale},
+        f"{VOLUME_PATH}/checkpoints_debug.pt",
+    )
+    volume.commit()
+
+    renders = {}
+    for view in test_views[:2]:
+        with torch.no_grad():
+            img, _ = render_view(g, view, sh_degree_at(iterations))
+        bgr = cv2.cvtColor(
+            (img.clamp(0, 1).cpu().numpy() * 255).astype("uint8"), cv2.COLOR_RGB2BGR
+        )
+        renders[view.name] = cv2.imencode(".png", bgr)[1].tobytes()
+    return {"history": json.dumps(history), "renders": renders}
+
+
 @app.local_entrypoint()
 def main():
     print(smoke_test.remote())
+
+
+@app.local_entrypoint()
+def run_debug_train(iterations: int = 4000, downscale: int = 4):
+    from pathlib import Path
+
+    result = debug_train.remote(iterations, downscale)
+    out = Path("output/debug")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "history.json").write_text(result["history"])
+    for name, png in result["renders"].items():
+        (out / f"render_{name}.png").write_bytes(png)
+    print(f"saved history + {len(result['renders'])} renders to {out}/")
 
 
 @app.local_entrypoint()
