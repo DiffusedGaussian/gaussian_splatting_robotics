@@ -20,7 +20,7 @@ Rasterizer: gsplat (we do NOT reimplement Section 6 / the CUDA rasterizer).
 | Held-out eval: PSNR / SSIM / LPIPS | §7 | `scripts/evaluate.py` | core (methodology) |
 | COLMAP binary parsing | — | `src/colmap_loader.py` | infra |
 | Camera dataclass, world↔view transforms | — | `src/cameras.py` | infra |
-| Untrained-render sanity check | — | `scripts/sanity_render.py` | infra |
+| Untrained-render sanity check | — | `modal_app.py::render_untrained` | infra |
 | Modal image/volume/GPU function | — | `modal_app.py` | infra |
 | .ply / .splat export | — | `scripts/export.py` | infra |
 
@@ -42,7 +42,7 @@ Rasterizer: gsplat (we do NOT reimplement Section 6 / the CUDA rasterizer).
 - [x] Phase 0
 - [x] Phase 1
 - [x] Phase 2
-- [ ] Phase 3
+- [x] Phase 3
 - [ ] Phase 4
 - [ ] Phase 5
 - [ ] Phase 6

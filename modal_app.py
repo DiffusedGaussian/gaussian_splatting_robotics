@@ -32,6 +32,9 @@ image = (
         "torchmetrics",
         "lpips",
     )
+    # Local code ships with every run (not baked into a layer), so edits to
+    # src/ never trigger an image rebuild.
+    .add_local_python_source("src")
 )
 
 # Persistent storage: dataset + checkpoints survive across containers.
@@ -76,6 +79,60 @@ def smoke_test() -> str:
     return "\n".join(lines)
 
 
+@app.function(
+    image=image, gpu="T4", timeout=600, volumes={VOLUME_PATH: volume}
+)
+def render_untrained(camera_index: int = 0) -> bytes:
+    """Phase 3 sanity check: rasterize the just-initialized Gaussians for one
+    training camera. Verifies camera conventions + data plumbing end-to-end.
+    Returns a PNG of the render."""
+    import cv2
+    import numpy as np
+    import torch
+    from gsplat import rasterization
+
+    from src.cameras import load_scene
+    from src.gaussians import GaussianModel
+
+    device = torch.device("cuda")
+    scene = load_scene(f"{VOLUME_PATH}/truck")
+    g = GaussianModel.from_sfm_points(scene.points_xyz, scene.points_rgb).to(device)
+    cam = scene.train_cameras[camera_index]
+    print(f"{len(g):,} Gaussians -> camera {cam.name} ({cam.width}x{cam.height})")
+
+    viewmat = torch.tensor(cam.viewmat, dtype=torch.float32, device=device)[None]
+    K = torch.tensor(cam.K, dtype=torch.float32, device=device)[None]
+    with torch.no_grad():
+        img, _, _ = rasterization(
+            g.means,
+            g.quats,
+            g.scales,
+            g.opacities,
+            g.sh_coeffs,
+            viewmat,
+            K,
+            width=cam.width,
+            height=cam.height,
+            sh_degree=0,  # only the DC term is initialized
+        )
+    img = (img[0].clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+    ok, png = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    assert ok
+    return png.tobytes()
+
+
 @app.local_entrypoint()
 def main():
     print(smoke_test.remote())
+
+
+@app.local_entrypoint()
+def sanity_render(camera_index: int = 0):
+    """Save the untrained render next to the ground-truth photo locally."""
+    from pathlib import Path
+
+    png = render_untrained.remote(camera_index)
+    out = Path("output/sanity")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "untrained_render.png").write_bytes(png)
+    print(f"saved {out / 'untrained_render.png'}")
