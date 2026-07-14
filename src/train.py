@@ -117,6 +117,10 @@ def train(
     log_every: int = 200,
     eval_every: int = 1000,
     log=print,
+    start_step: int = 1,
+    ctrl: DensityController | None = None,
+    checkpoint_every: int = 0,
+    checkpoint_fn=None,  # called as checkpoint_fn(step, ctrl)
 ) -> list[dict]:
     """The §5.1/§5.2 loop. Per-iteration order matches the official code:
     backward -> accumulate stats -> densify/prune -> optimizer step.
@@ -125,12 +129,13 @@ def train(
     only funds the densification statistics.
     """
     device = g.means.device
-    ctrl = DensityController(len(g), device)
+    if ctrl is None:
+        ctrl = DensityController(len(g), device)
     history = []
     order = torch.randperm(len(train_views))
     ema_loss = None
 
-    for step in range(1, iterations + 1):
+    for step in range(start_step, iterations + 1):
         if (step - 1) % len(train_views) == 0:
             order = torch.randperm(len(train_views))  # reshuffle each epoch
         view = train_views[order[(step - 1) % len(train_views)]]
@@ -158,4 +163,6 @@ def train(
             history.append(entry)
             if step % log_every == 0 or step == iterations or "psnr" in entry:
                 log(str(entry))
+        if checkpoint_every and checkpoint_fn and step % checkpoint_every == 0:
+            checkpoint_fn(step, ctrl)
     return history

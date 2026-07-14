@@ -167,9 +167,110 @@ def debug_train(iterations: int = 4000, downscale: int = 4) -> dict:
     return {"history": json.dumps(history), "renders": renders}
 
 
+@app.function(
+    image=image,
+    gpu="L40S",
+    timeout=2 * 3600,
+    volumes={VOLUME_PATH: volume},
+    # Retries are safe because the function resumes from the rolling
+    # checkpoint on entry — a preempted run loses at most 5000 steps.
+    retries=modal.Retries(max_retries=2),
+)
+def full_train(iterations: int = 30_000, downscale: int = 1) -> dict:
+    """Phase 8: full-resolution 30k-iteration run."""
+    import io
+    import json
+    import os
+
+    import cv2
+    import torch
+
+    from src.cameras import load_scene
+    from src.data import prepare_views
+    from src.densify import DensityController
+    from src.gaussians import GaussianModel
+    from src.train import build_optimizer, render_view, sh_degree_at, train
+
+    device = torch.device("cuda")
+    scene = load_scene(f"{VOLUME_PATH}/truck")
+    train_views = prepare_views(scene.train_cameras, device, downscale)
+    test_views = prepare_views(scene.test_cameras, device, downscale)
+
+    ckpt_path = f"{VOLUME_PATH}/checkpoints/full_run.pt"
+    if os.path.exists(ckpt_path):
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
+        g = GaussianModel(**ckpt["model"]).to(device)
+        optimizer = build_optimizer(g, scene.extent)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        ctrl = DensityController(len(g), device)
+        for k, v in ckpt["ctrl"].items():
+            setattr(ctrl, k, v.to(device))
+        start_step = ckpt["step"] + 1
+        print(f"resuming from step {ckpt['step']} ({len(g):,} Gaussians)")
+    else:
+        g = GaussianModel.from_sfm_points(scene.points_xyz, scene.points_rgb).to(device)
+        optimizer = build_optimizer(g, scene.extent)
+        ctrl, start_step = DensityController(len(g), device), 1
+
+    def save_checkpoint(step: int, ctrl: DensityController):
+        os.makedirs(f"{VOLUME_PATH}/checkpoints", exist_ok=True)
+        torch.save(
+            {
+                "step": step,
+                "model": {k: v.detach() for k, v in g.state_dict().items()},
+                "optimizer": optimizer.state_dict(),
+                "ctrl": {
+                    "grad_accum": ctrl.grad_accum,
+                    "num_obs": ctrl.num_obs,
+                    "max_radii": ctrl.max_radii,
+                },
+            },
+            ckpt_path,
+        )
+        volume.commit()
+        print(f"checkpoint saved at step {step}")
+
+    history = train(
+        g,
+        optimizer,
+        train_views,
+        scene.extent,
+        iterations,
+        test_views=test_views,
+        start_step=start_step,
+        ctrl=ctrl,
+        checkpoint_every=5000,
+        checkpoint_fn=save_checkpoint,
+    )
+    save_checkpoint(iterations, ctrl)
+
+    renders = {}
+    for view in test_views[:2]:
+        with torch.no_grad():
+            img, _ = render_view(g, view, sh_degree_at(iterations))
+        bgr = cv2.cvtColor(
+            (img.clamp(0, 1).cpu().numpy() * 255).astype("uint8"), cv2.COLOR_RGB2BGR
+        )
+        renders[view.name] = cv2.imencode(".png", bgr)[1].tobytes()
+    return {"history": json.dumps(history), "renders": renders}
+
+
 @app.local_entrypoint()
 def main():
     print(smoke_test.remote())
+
+
+@app.local_entrypoint()
+def run_full_train(iterations: int = 30_000, downscale: int = 1):
+    from pathlib import Path
+
+    result = full_train.remote(iterations, downscale)
+    out = Path("output/full")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "history.json").write_text(result["history"])
+    for name, png in result["renders"].items():
+        (out / f"render_{name}.png").write_bytes(png)
+    print(f"saved history + {len(result['renders'])} renders to {out}/")
 
 
 @app.local_entrypoint()

@@ -96,6 +96,31 @@
 
 ---
 
+### 2026-07-13 — Adaptive density control (Phase 5, `densify.py`)
+**File(s):** `src/densify.py`, `tests/test_densify.py`
+**Reference:** Paper §5.2, Fig. 4 (clone/split/prune/opacity reset)
+
+**What it does (plain language):** Every 100 iterations, per-Gaussian accumulated screen-space gradients (converted from gsplat's pixel units into the paper's NDC units) are compared against a threshold. Small Gaussians above it get cloned; large ones get split into two smaller children (scale ÷1.6). Low-opacity and oversized Gaussians get pruned. Every 3000 iterations, all opacities get reset to force floaters to re-earn their existence. Verified by unit tests plus a diff against the official implementation, which caught two real bugs the tests alone hadn't.
+
+**What confused me initially (two genuine inversions, not just imprecision):**
+1. Got the clone-vs-split diagnosis backwards — described splitting a Gaussian as "counter-intuitive" and conflated which size/gradient combination maps to which remedy.
+2. Got the opacity-reset-plus-momentum-wipe mechanism backwards — reasoned that leftover momentum after a reset would leave opacity "too small to grow," when the actual risk is the opposite: leftover momentum snaps opacity back *up*, undoing the reset within a few steps.
+
+**Smaller gaps, not inversions:**
+3. Explained *that* pixel-to-NDC conversion matters (units must match) but not *what specifically happens* if skipped — it's not an error, it's silent: unconverted gradients are ~W/2× too small, so they never cross the threshold and densification quietly never fires.
+4. Named "optimizer surgery" correctly in general but not the two concrete failure modes it prevents (a hard shape-mismatch crash if skipped entirely, vs. silently erasing survivors' momentum too if handled by a crude full reset).
+5. Didn't have a reason for why size-based pruning is gated to start only after the first opacity reset — hadn't connected that "large" alone isn't a reliable floater signal before that reset has had a chance to separate real floaters from legitimately large Gaussians.
+6. Right general framing on diff-vs-test verification (technical vs. logic check) but hadn't connected *why* structurally: tests only catch violations of what you thought to write down; a diff catches undocumented, load-bearing details you didn't know existed at all.
+7. Right symptom (overlap) for an overly gentle split factor, but not the sharper consequence: near-parent-sized children buy almost no real resolution, and since the region's gradient stays high, it triggers a runaway re-split cascade instead of ever resolving the original detail.
+
+**How I resolved it (the two inversions, precisely):**
+1. Small + high-gradient = under-reconstruction (a gap; clone duplicates in place so copies can drift apart and cover more area). Large + high-gradient = over-reconstruction (one blob smearing over needed local detail; split lets each child specialize). Neither is counter-intuitive — each is the matched remedy to its diagnosis. The actually-wrong version would be reversed: cloning an already-large smear, or splitting an already-small, isolated Gaussian.
+2. Adam's momentum reflects the trajectory *before* the reset. If only the value is reset and momentum is left alone, the next update applies that leftover momentum and pushes opacity right back toward where it was — undoing the reset in a handful of steps. Wiping momentum alongside the value is what actually forces a fresh start.
+
+**One-liner for a slide:** "Density control's two inversions taught the same lesson twice: a mechanism's *name* (clone/split, opacity reset) doesn't tell you the direction of the failure if you get the diagnosis or the momentum backwards — always trace which case triggers which remedy, explicitly, rather than pattern-matching on vocabulary."
+
+---
+
 ## Presentation outline
 
 *Fill in as entries accumulate — don't plan this up front.*
