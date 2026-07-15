@@ -18,6 +18,10 @@ from .gaussians import GaussianModel, inverse_sigmoid
 
 # §5.2 hyperparameters (values from the official implementation).
 GRAD_THRESHOLD = 2e-4  # tau_pos, in NDC units
+# AbsGS (2024) ablation: summing |grad| per contributing pixel instead of the
+# net (post-cancellation) gradient needs a ~4x higher bar, since the raw
+# magnitude is larger before opposing contributions cancel. See docs/plan.md.
+ABSGRAD_THRESHOLD = 8e-4
 PERCENT_DENSE = 0.01  # clone below, split above this fraction of scene extent
 SPLIT_SCALE_DOWN = 1.6  # phi: children are parent-scale / 1.6
 N_SPLIT = 2  # children per split
@@ -44,10 +48,18 @@ class DensityController:
         self.max_radii = torch.zeros(num_gaussians, device=device)
 
     @torch.no_grad()
-    def accumulate(self, meta: dict, width: int, height: int) -> None:
+    def accumulate(self, meta: dict, width: int, height: int, absgrad: bool = False) -> None:
         """Call after loss.backward(). Needs meta["means2d"].retain_grad()
-        to have been called before backward."""
-        grads = meta["means2d"].grad.squeeze(0)  # (N, 2), pixel units
+        to have been called before backward.
+
+        absgrad=True reads meta["means2d"].absgrad instead of .grad: gsplat
+        accumulates |grad| per contributing pixel during its backward pass,
+        before opposing per-pixel gradients on a large Gaussian can cancel
+        each other out in the ordinary sum. Requires rasterization(...,
+        absgrad=True) at render time (see render_view).
+        """
+        means2d = meta["means2d"]
+        grads = (means2d.absgrad if absgrad else means2d.grad).squeeze(0)  # (N, 2), px
         # gsplat gradients are w.r.t. pixel coords; the paper threshold is in
         # NDC. x_pix = (x_ndc + 1) * W/2  =>  dL/dx_ndc = dL/dx_pix * W/2.
         scale = grads.new_tensor([width / 2, height / 2])
@@ -66,6 +78,7 @@ class DensityController:
         model: GaussianModel,
         optimizer: torch.optim.Adam,
         scene_extent: float,
+        grad_threshold: float = GRAD_THRESHOLD,
     ) -> dict[str, int] | None:
         """Call once per training step (after accumulate). Runs the §5.2
         schedule; returns surgery stats on the steps where it acts."""
@@ -77,6 +90,7 @@ class DensityController:
             stats = _refine_step(
                 self, model, optimizer, scene_extent,
                 prune_by_size=step > OPACITY_RESET_INTERVAL,
+                grad_threshold=grad_threshold,
             )
             # Population changed: statistics restart for the new census.
             device = self.grad_accum.device
@@ -218,10 +232,11 @@ def _refine_step(
     optimizer: torch.optim.Adam,
     scene_extent: float,
     prune_by_size: bool,
+    grad_threshold: float = GRAD_THRESHOLD,
 ) -> dict[str, int]:
     """One densify+prune cycle: Fig. 4 fork, then cleanup, in one surgery pass."""
     avg_grad = ctrl.grad_accum / ctrl.num_obs.clamp(min=1)
-    flagged = avg_grad >= GRAD_THRESHOLD
+    flagged = avg_grad >= grad_threshold
     big = model.scales.detach().max(dim=-1).values > PERCENT_DENSE * scene_extent
     clone_mask = flagged & ~big
     split_mask = flagged & big

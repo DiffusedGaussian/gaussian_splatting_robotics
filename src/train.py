@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import torch
 
-from .densify import DensityController
+from .densify import ABSGRAD_THRESHOLD, GRAD_THRESHOLD, DensityController
 from .gaussians import GaussianModel
 from .losses import photometric_loss
 
@@ -65,7 +65,9 @@ def update_position_lr(optimizer: torch.optim.Adam, step: int, scene_extent: flo
             group["lr"] = position_lr(step, scene_extent)
 
 
-def render_view(g: GaussianModel, view, sh_degree: int, training: bool = False):
+def render_view(
+    g: GaussianModel, view, sh_degree: int, training: bool = False, absgrad: bool = False
+):
     """One gsplat rasterization of the current model for one camera.
 
     Returns (image (H, W, 3), meta). During training, meta["means2d"] keeps
@@ -90,6 +92,7 @@ def render_view(g: GaussianModel, view, sh_degree: int, training: bool = False):
         # packed=True returns only frustum-intersecting Gaussians plus an id
         # map — leaner, but indirect.
         packed=False,
+        absgrad=absgrad,
     )
     if training:
         meta["means2d"].retain_grad()
@@ -121,6 +124,7 @@ def train(
     ctrl: DensityController | None = None,
     checkpoint_every: int = 0,
     checkpoint_fn=None,  # called as checkpoint_fn(step, ctrl)
+    absgrad: bool = False,
 ) -> list[dict]:
     """The §5.1/§5.2 loop. Per-iteration order matches the official code:
     backward -> accumulate stats -> densify/prune -> optimizer step.
@@ -131,6 +135,7 @@ def train(
     device = g.means.device
     if ctrl is None:
         ctrl = DensityController(len(g), device)
+    grad_threshold = ABSGRAD_THRESHOLD if absgrad else GRAD_THRESHOLD
     history = []
     order = torch.randperm(len(train_views))
     ema_loss = None
@@ -143,13 +148,13 @@ def train(
         update_position_lr(optimizer, step, scene_extent)
         sh_deg = sh_degree_at(step)
 
-        img, meta = render_view(g, view, sh_deg, training=True)
+        img, meta = render_view(g, view, sh_deg, training=True, absgrad=absgrad)
         loss = photometric_loss(img.permute(2, 0, 1), view.image)
         loss.backward()
 
         with torch.no_grad():
-            ctrl.accumulate(meta, view.width, view.height)
-            stats = ctrl.refine(step, g, optimizer, scene_extent)
+            ctrl.accumulate(meta, view.width, view.height, absgrad=absgrad)
+            stats = ctrl.refine(step, g, optimizer, scene_extent, grad_threshold=grad_threshold)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 

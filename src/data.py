@@ -25,7 +25,7 @@ class View:
 
 
 def prepare_views(
-    cameras: list[Camera], device: torch.device, downscale: int = 1
+    cameras: list[Camera], device: torch.device, downscale: float = 1
 ) -> list[View]:
     views = []
     for cam in cameras:

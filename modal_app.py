@@ -28,6 +28,7 @@ image = (
         "scipy",
         "opencv-python-headless",
         "plyfile",
+        "pygltflib",
         "tqdm",
         "torchmetrics",
         "lpips",
@@ -176,8 +177,17 @@ def debug_train(iterations: int = 4000, downscale: int = 4) -> dict:
     # checkpoint on entry — a preempted run loses at most 5000 steps.
     retries=modal.Retries(max_retries=2),
 )
-def full_train(iterations: int = 30_000, downscale: int = 1) -> dict:
-    """Phase 8: full-resolution 30k-iteration run."""
+def full_train(
+    iterations: int = 30_000, downscale: int = 1, absgrad: bool = False
+) -> dict:
+    """Phase 8 (absgrad=False) / Phase 9 ablation (absgrad=True): full-res run.
+
+    absgrad=True swaps the §5.2 densification signal for AbsGS's absolute
+    per-pixel gradient sum (see src/densify.py ABSGRAD_THRESHOLD) — everything
+    else (loss, LRs, SH schedule, clone/split/prune logic) is identical, so
+    any PSNR/census delta against the absgrad=False run isolates that one
+    change.
+    """
     import io
     import json
     import os
@@ -196,7 +206,8 @@ def full_train(iterations: int = 30_000, downscale: int = 1) -> dict:
     train_views = prepare_views(scene.train_cameras, device, downscale)
     test_views = prepare_views(scene.test_cameras, device, downscale)
 
-    ckpt_path = f"{VOLUME_PATH}/checkpoints/full_run.pt"
+    ckpt_name = "ablation_absgrad.pt" if absgrad else "full_run.pt"
+    ckpt_path = f"{VOLUME_PATH}/checkpoints/{ckpt_name}"
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
         g = GaussianModel(**ckpt["model"]).to(device)
@@ -241,6 +252,7 @@ def full_train(iterations: int = 30_000, downscale: int = 1) -> dict:
         ctrl=ctrl,
         checkpoint_every=5000,
         checkpoint_fn=save_checkpoint,
+        absgrad=absgrad,
     )
     save_checkpoint(iterations, ctrl)
 
@@ -260,17 +272,29 @@ def main():
     print(smoke_test.remote())
 
 
-@app.local_entrypoint()
-def run_full_train(iterations: int = 30_000, downscale: int = 1):
+def _save_train_result(result: dict, out_dir: str):
     from pathlib import Path
 
-    result = full_train.remote(iterations, downscale)
-    out = Path("output/full")
+    out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "history.json").write_text(result["history"])
     for name, png in result["renders"].items():
         (out / f"render_{name}.png").write_bytes(png)
     print(f"saved history + {len(result['renders'])} renders to {out}/")
+
+
+@app.local_entrypoint()
+def run_full_train(iterations: int = 30_000, downscale: int = 1):
+    _save_train_result(full_train.remote(iterations, downscale), "output/full")
+
+
+@app.local_entrypoint()
+def run_ablation_absgrad(iterations: int = 30_000, downscale: int = 1):
+    """Same run as Phase 8, only the densification gradient signal changes
+    (see ABSGRAD_THRESHOLD in src/densify.py). Writes to a separate
+    checkpoint/output dir so it never overwrites the Phase 8 baseline."""
+    result = full_train.remote(iterations, downscale, absgrad=True)
+    _save_train_result(result, "output/ablation_absgrad")
 
 
 @app.local_entrypoint()
@@ -296,3 +320,45 @@ def sanity_render(camera_index: int = 0):
     out.mkdir(parents=True, exist_ok=True)
     (out / "untrained_render.png").write_bytes(png)
     print(f"saved {out / 'untrained_render.png'}")
+
+
+@app.function(image=image, gpu="T4", timeout=600, volumes={VOLUME_PATH: volume})
+def evaluate_checkpoint(checkpoint_name: str = "full_run.pt") -> dict:
+    """Phase 9: PSNR/SSIM/LPIPS at the paper's matched 1600px-width protocol."""
+    from src.evaluate import evaluate
+
+    return evaluate(
+        f"{VOLUME_PATH}/checkpoints/{checkpoint_name}", f"{VOLUME_PATH}/truck"
+    )
+
+
+@app.local_entrypoint()
+def run_evaluate(checkpoint_name: str = "full_run.pt"):
+    result = evaluate_checkpoint.remote(checkpoint_name)
+    for k, v in result.items():
+        print(f"{k}: {v:.4f}" if isinstance(v, float) else f"{k}: {v}")
+
+
+@app.function(image=image, volumes={VOLUME_PATH: volume})
+def export_checkpoint(checkpoint_name: str = "full_run.pt", fmt: str = "ply") -> bytes:
+    """Phase 9: export a checkpoint to .ply (universally supported) or .glb
+    (KHR_gaussian_splatting, Release-Candidate spec — see src/export.py)."""
+    import tempfile
+
+    from src.export import export_glb, export_ply
+
+    export_fn = export_glb if fmt == "glb" else export_ply
+    with tempfile.NamedTemporaryFile(suffix=f".{fmt}") as tmp:
+        export_fn(f"{VOLUME_PATH}/checkpoints/{checkpoint_name}", tmp.name)
+        return open(tmp.name, "rb").read()
+
+
+@app.local_entrypoint()
+def run_export(checkpoint_name: str = "full_run.pt", fmt: str = "ply"):
+    from pathlib import Path
+
+    data = export_checkpoint.remote(checkpoint_name, fmt)
+    out = Path(f"output/truck.{fmt}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    print(f"wrote {len(data):,} bytes to {out}")

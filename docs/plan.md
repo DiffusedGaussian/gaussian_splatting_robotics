@@ -48,4 +48,4 @@ Rasterizer: gsplat (we do NOT reimplement Section 6 / the CUDA rasterizer).
 - [x] Phase 6 — 4k iters @ /4 res on L4: loss 0.149→0.052, PSNR 23.19 (paper full-run: 25.19), census 136k→588k, opacity-reset dynamics visible at step 3000
 - [x] Phase 7
 - [x] Phase 8 — 30k iters full res on L40S (~50 min): PSNR 24.46 vs paper 25.19 (-0.73 dB), census peak+freeze 2.42M at densify stop, checkpoint+resume via Volume
-- [ ] Phase 9
+- [ ] Phase 9 — matched-protocol eval done (PSNR 24.89/SSIM 0.864/LPIPS 0.219 vs paper 25.19, downscale ratio bug fixed: float not integer factor). .ply export computed on Modal (566MB, 2.42M Gaussians) but local download interrupted by poor connection — re-run `modal run modal_app.py::run_export` to fetch, no recompute needed. .glb (KHR_gaussian_splatting RC spec) export path built + unit-tested, not yet run against the real checkpoint. Ablation (absgrad) wired but not launched. Writeup not started.
